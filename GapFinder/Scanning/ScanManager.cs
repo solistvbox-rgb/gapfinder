@@ -95,18 +95,32 @@ namespace GapFinder.Scanning
 
         private static async Task RunAsync(ScanRequest request, ILibraryManager libraryManager, IProviderManager providerManager, IFileSystem fileSystem, ResultStore store, GapFinderLogger logger, CancellationToken token)
         {
-            var libraries = LibraryHelper.ResolveLibraries(libraryManager, request.LibraryIds);
             ProviderCache cache = null;
             try
             {
-                logger.Info("[GapFinder] Search started (series: {0}, movie collections: {1}, ignore cache: {2}).", request.ScanSeries, request.ScanMovies, request.IgnoreCache);
+                // Inside the try: an error here must end the search too, otherwise it would count as running forever.
+                var libraries = LibraryHelper.ResolveLibraries(libraryManager, request.LibraryIds);
+                var scanSeries = request.ScanSeries && HasSuitableLibrary(request.LibraryIds, libraries, LibraryHelper.CanContainSeries);
+                var scanMovies = request.ScanMovies && HasSuitableLibrary(request.LibraryIds, libraries, LibraryHelper.CanContainMovies);
+                if (!scanSeries && !scanMovies)
+                {
+                    throw new InvalidOperationException("None of the selected libraries fits this search.");
+                }
+                lock (Sync)
+                {
+                    // The page reloads only the results that were really searched.
+                    _status.ScanSeries = scanSeries;
+                    _status.ScanMovies = scanMovies;
+                }
+
+                logger.Info("[GapFinder] Search started (series: {0}, movie collections: {1}, ignore cache: {2}).", scanSeries, scanMovies, request.IgnoreCache);
                 cache = ProviderCache.Load(store.Json, logger);
 
                 // Save both results only after everything has finished - a cancel leaves the previous results untouched.
                 SeriesResults seriesResults = null;
                 MovieResults movieResults = null;
 
-                if (request.ScanSeries)
+                if (scanSeries)
                 {
                     var scanner = new SeriesScanner(libraryManager, providerManager, logger, cache, !request.IgnoreCache);
                     var seriesWarnings = scanner.CheckProviders(libraries);
@@ -118,7 +132,7 @@ namespace GapFinder.Scanning
                     seriesWarnings.ForEach(w => logger.Warn("[GapFinder] {0}", w));
                 }
 
-                if (request.ScanMovies)
+                if (scanMovies)
                 {
                     var scanner = new MovieCollectionScanner(libraryManager, providerManager, fileSystem, logger, cache, !request.IgnoreCache);
                     var movieWarnings = scanner.CheckProviders(libraries);
@@ -155,10 +169,19 @@ namespace GapFinder.Scanning
             }
             catch (Exception ex)
             {
+                // Like after a cancel: the answers fetched so far are valid.
+                cache?.Save(store.Json, logger);
                 logger.ErrorException("[GapFinder] Search failed", ex);
                 Finish(false, ex.Message);
             }
         }
+
+        /// <summary>
+        /// "Both" with only movie libraries selected must not search series: the empty result would replace the saved
+        /// one. Without a selection (all libraries) an empty result is correct.
+        /// </summary>
+        public static bool HasSuitableLibrary(string[] selectedIds, List<LibraryInfo> libraries, Func<string, bool> fits) =>
+            selectedIds == null || selectedIds.Length == 0 || libraries.Any(l => fits(l.CollectionType));
 
         private static void BeginPhase(string phase, int total)
         {

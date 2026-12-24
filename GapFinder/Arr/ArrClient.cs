@@ -89,6 +89,11 @@ namespace GapFinder.Arr
                     {
                         throw new ArrException(_service + " did not answer within 30 seconds (" + _baseUrl + ").");
                     }
+                    catch (System.IO.IOException ex)
+                    {
+                        // The connection broke while the answer was read (HttpClient does not wrap this).
+                        throw new ArrException(_service + " closed the connection before the answer was complete (" + _baseUrl + "): " + ex.Message);
+                    }
                     catch (HttpRequestException ex)
                     {
                         throw new ArrException(_service + " is not reachable at " + _baseUrl + ": " + (ex.InnerException?.Message ?? ex.Message));

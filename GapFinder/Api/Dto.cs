@@ -278,5 +278,13 @@ namespace GapFinder.Api
         public bool IncludeSpecials { get; set; }
         public bool IncludeUnaired { get; set; }
         public bool IncludeIgnored { get; set; }
+        /// <summary>Text filter of the page (series/episode or collection/movie name).</summary>
+        public string Query { get; set; }
+        /// <summary>Series only: "Continuing" or "Ended"; empty = all.</summary>
+        public string Status { get; set; }
+        /// <summary>Series only: only completely missing seasons.</summary>
+        public bool OnlyFullSeasons { get; set; }
+        /// <summary>Series only: comma-separated ids of the series whose upcoming episodes are shown on the page.</summary>
+        public string UpcomingSeriesIds { get; set; }
     }
 }

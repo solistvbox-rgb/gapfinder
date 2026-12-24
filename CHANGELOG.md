@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.0.5
+
+- The "Check your library settings" hint was hidden when nothing missing was found - exactly when it matters.
+- "Both" with only movie (or only series) libraries selected no longer replaces the saved results of the other tab
+  with an empty list.
+- A search could stay "running" until the server was restarted when the libraries could not be read.
+- An unreadable ignore list is no longer overwritten; a damaged file is kept as a copy.
+- Sonarr/Radarr: saving another address asks for the API key again, so the saved key is never sent to a new address.
+- Sonarr: seasons released on one day with a different numbering are matched by title instead of by number.
+- The export uses all filters of the page, including text, status, "Only completely missing seasons" and "+N upcoming".
+- NFO files that are not saved as UTF-8 are reported and left unchanged instead of losing their umlauts.
+- "Remove from collection"/"Remove collection": a movie whose NFO could not be changed stays in the list. Both are
+  blocked while a search is running, which would otherwise list the removed entries again.
+- Movies with only an IMDb id are no longer listed as assigned to a wrong collection, and no longer as missing when
+  title and year match.
+- Answers of TheTVDB/TMDB are kept when a search fails, not only when it is cancelled.
+- Results, ignore list and cache are replaced in one step where the file system supports it, so a crash does not
+  lose them.
+- Sonarr/Radarr: a connection that breaks off is reported as an error for that movie instead of failing the whole
+  action; after an error "Send to Radarr" can be clicked again.
+- The page could show a finished search as running when an old status answer arrived late.
+
 ## 1.0.0.4
 
 - Air and release dates were shown one day too early on servers east of UTC (e.g. Europe), and episodes counted as

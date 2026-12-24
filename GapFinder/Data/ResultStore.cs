@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.IO;
 using MediaBrowser.Model.Logging;
@@ -98,20 +99,8 @@ namespace GapFinder.Data
         {
             lock (Sync)
             {
-                var results = LoadMovies();
-                var changed = false;
-                foreach (var collection in results.Collections ?? new List<CollectionResult>())
-                {
-                    if (!string.Equals(collection.TmdbId, collectionTmdbId, StringComparison.OrdinalIgnoreCase) || collection.WronglyAssigned == null)
-                    {
-                        continue;
-                    }
-                    changed |= collection.WronglyAssigned.RemoveAll(m => string.Equals(m.Id, movieId, StringComparison.OrdinalIgnoreCase)) > 0;
-                }
-                if (changed)
-                {
-                    SaveMovies(results);
-                }
+                ChangeCollection(collectionTmdbId, c => Copy(c, c.Present,
+                    c.WronglyAssigned?.Where(m => !string.Equals(m.Id, movieId, StringComparison.OrdinalIgnoreCase)).ToList()));
             }
         }
 
@@ -124,21 +113,45 @@ namespace GapFinder.Data
             var ids = new HashSet<string>(movieIds.Where(id => id != null), StringComparer.OrdinalIgnoreCase);
             lock (Sync)
             {
-                var results = LoadMovies();
-                var collections = results.Collections ?? new List<CollectionResult>();
-                var changed = false;
-                foreach (var collection in collections.Where(c => string.Equals(c.TmdbId, collectionTmdbId, StringComparison.OrdinalIgnoreCase)))
+                ChangeCollection(collectionTmdbId, c =>
                 {
-                    changed |= collection.Present != null && collection.Present.RemoveAll(m => ids.Contains(m.Id)) > 0;
-                }
-                changed |= collections.RemoveAll(c => c.RemovedFromTmdb && string.Equals(c.TmdbId, collectionTmdbId, StringComparison.OrdinalIgnoreCase) &&
-                    (c.Present == null || c.Present.Count == 0)) > 0;
-                if (changed)
-                {
-                    SaveMovies(results);
-                }
+                    var present = c.Present?.Where(m => !ids.Contains(m.Id)).ToList();
+                    return c.RemovedFromTmdb && (present == null || present.Count == 0) ? null : Copy(c, present, c.WronglyAssigned);
+                });
             }
         }
+
+        /// <summary>
+        /// Saves a changed copy (change returns null = drop the collection). The loaded results are never modified:
+        /// other requests may be sending them to a page at the same time, outside the lock.
+        /// </summary>
+        private void ChangeCollection(string tmdbId, Func<CollectionResult, CollectionResult> change)
+        {
+            var results = LoadMovies();
+            var old = results.Collections ?? new List<CollectionResult>();
+            if (!old.Any(c => string.Equals(c.TmdbId, tmdbId, StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+            SaveMovies(new MovieResults
+            {
+                ScanDateUtc = results.ScanDateUtc,
+                LibraryNames = results.LibraryNames,
+                Warnings = results.Warnings,
+                Collections = old.Select(c => string.Equals(c.TmdbId, tmdbId, StringComparison.OrdinalIgnoreCase) ? change(c) : c).Where(c => c != null).ToList()
+            });
+        }
+
+        private static CollectionResult Copy(CollectionResult c, List<PresentMovie> present, List<PresentMovie> wronglyAssigned) => new CollectionResult
+        {
+            TmdbId = c.TmdbId,
+            Name = c.Name,
+            Error = c.Error,
+            RemovedFromTmdb = c.RemovedFromTmdb,
+            Present = present,
+            Missing = c.Missing,
+            WronglyAssigned = wronglyAssigned
+        };
 
         public HashSet<string> LoadIgnored()
         {
@@ -153,7 +166,7 @@ namespace GapFinder.Data
         {
             lock (Sync)
             {
-                var set = LoadIgnored();
+                var set = LoadIgnoredForUpdate();
                 foreach (var key in keys)
                 {
                     if (ignore)
@@ -168,6 +181,44 @@ namespace GapFinder.Data
                 Write(Plugin.Instance.IgnoreListFilePath, new IgnoreList { Keys = new List<string>(set) });
                 return set;
             }
+        }
+
+        /// <summary>
+        /// Like LoadIgnored, but never treats an unreadable file as an empty list - saving would then delete all
+        /// ignored entries. Locked file: nothing is changed. Damaged file: it is kept as a copy, then a new list starts.
+        /// </summary>
+        private HashSet<string> LoadIgnoredForUpdate()
+        {
+            var path = Plugin.Instance.IgnoreListFilePath;
+            IgnoreList list = null;
+            if (File.Exists(path))
+            {
+                try
+                {
+                    // Read first: tells "locked/no access" apart from "damaged content", whatever the serializer throws.
+                    File.ReadAllBytes(path);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    _logger.Error("[GapFinder] Could not read {0}: {1}", path, ex.Message);
+                    throw new ArgumentException("The ignore list cannot be read at the moment - nothing was changed. Please try again.");
+                }
+                try
+                {
+                    list = _json.DeserializeFromFile<IgnoreList>(path);
+                }
+                catch (Exception ex) when (!(ex is IOException) && !(ex is UnauthorizedAccessException))
+                {
+                    _logger.Error("[GapFinder] Could not read {0}: {1}", path, ex.Message);
+                }
+                if (list?.Keys == null)
+                {
+                    var copy = path + ".damaged-" + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
+                    File.Copy(path, copy);
+                    _logger.Warn("[GapFinder] The ignore list is damaged and starts empty; the old file was kept as {0}.", copy);
+                }
+            }
+            return new HashSet<string>(list?.Keys ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
         }
 
         private T Read<T>(string path) where T : class
@@ -199,9 +250,26 @@ namespace GapFinder.Data
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var tmp = path + ".tmp";
             _json.SerializeToFile(value, tmp);
+            ReplaceFile(tmp, path);
+        }
+
+        /// <summary>
+        /// Replaces path by tmp in one step, so a crash never leaves neither file. File systems without that function
+        /// (some network shares) fall back to delete and move.
+        /// </summary>
+        internal static void ReplaceFile(string tmp, string path)
+        {
             if (File.Exists(path))
             {
-                File.Delete(path);
+                try
+                {
+                    File.Replace(tmp, path, null);
+                    return;
+                }
+                catch (Exception ex) when ((ex is IOException || ex is PlatformNotSupportedException) && File.Exists(tmp))
+                {
+                    File.Delete(path);
+                }
             }
             File.Move(tmp, path);
         }

@@ -91,6 +91,8 @@ namespace GapFinder.Api
             var radarr = NormalizeService(request.Radarr, "Radarr");
 
             // API keys: a new key is stored encrypted, empty keeps the old key, ClearApiKey removes it.
+            RequireKeyForNewAddress("Sonarr", request.Sonarr, sonarr.Url, config.SonarrUrl, config.SonarrApiKey);
+            RequireKeyForNewAddress("Radarr", request.Radarr, radarr.Url, config.RadarrUrl, config.RadarrApiKey);
             var sonarrKey = NewProtectedKey(request.Sonarr, config.SonarrApiKey);
             var radarrKey = NewProtectedKey(request.Radarr, config.RadarrApiKey);
             ValidateApiMode("Sonarr", sonarr, sonarrKey);
@@ -208,6 +210,19 @@ namespace GapFinder.Api
             }
             var key = (service?.ApiKey ?? string.Empty).Trim();
             return key.Length > 0 ? SecretProtector.Protect(key) : (current ?? string.Empty);
+        }
+
+        /// <summary>
+        /// Same rule as "Test connection": a saved key belongs to the saved address. Otherwise saving another address
+        /// would send the encrypted key there in plain text with the next request.
+        /// </summary>
+        private static void RequireKeyForNewAddress(string name, ArrServiceDto service, string newUrl, string savedUrl, string savedKey)
+        {
+            var keepsKey = SecretProtector.IsProtected(savedKey) && !(service != null && service.ClearApiKey) && string.IsNullOrWhiteSpace(service?.ApiKey);
+            if (keepsKey && newUrl.Length > 0 && !SameAddress(newUrl, savedUrl))
+            {
+                throw new ArgumentException(name + ": the address differs from the saved one. Select \"API\" and enter the API key again, or tick \"Remove saved key\".");
+            }
         }
 
         private static void ValidateApiMode(string name, ArrServiceDto service, string protectedKey)
@@ -353,11 +368,7 @@ namespace GapFinder.Api
         public void Post(ClearResults request)
         {
             EnsureNotUninstalling();
-            // Otherwise the running search would write the results again right away.
-            if (ScanManager.GetStatus().IsRunning)
-            {
-                throw new ArgumentException("A search is running. Cancel it first.");
-            }
+            EnsureNoSearchRunning();
             _store.ClearResults();
             _logger.Info("[GapFinder] Search results deleted.");
         }
@@ -371,6 +382,7 @@ namespace GapFinder.Api
         public object Post(RemoveMovieFromCollection request)
         {
             EnsureNotUninstalling();
+            EnsureNoSearchRunning();
             var tmdbId = RequireCollectionTmdbId(request.CollectionTmdbId);
             var movie = string.IsNullOrEmpty(request.MovieId) ? null : _libraryManager.GetItemById(request.MovieId) as Movie;
             if (movie == null)
@@ -382,8 +394,20 @@ namespace GapFinder.Api
             var result = RemoveFromCollectionCore(movie, tmdbId, request.CollectionName, touchedBoxSets);
             result.DeletedBoxSets = DeleteEmptyBoxSets(touchedBoxSets.Values);
 
+            if (HasNfoError(result))
+            {
+                return result;
+            }
             _store.RemoveWrongAssignment(request.MovieId, tmdbId);
-            _store.SetIgnored(new[] { IgnoreKeys.Assignment(request.MovieId, tmdbId) }, false);
+            try
+            {
+                _store.SetIgnored(new[] { IgnoreKeys.Assignment(request.MovieId, tmdbId) }, false);
+            }
+            catch (Exception ex)
+            {
+                // The movie is already removed - an unreadable ignore list must not report that as failed.
+                _logger.Warn("[GapFinder] The ignore list was not updated: {0}", ex.Message);
+            }
             return result;
         }
 
@@ -395,6 +419,7 @@ namespace GapFinder.Api
         public object Post(RemoveRemovedCollection request)
         {
             EnsureNotUninstalling();
+            EnsureNoSearchRunning();
             var tmdbId = RequireCollectionTmdbId(request.CollectionTmdbId);
             var collection = (_store.LoadMovies().Collections ?? new List<CollectionResult>())
                 .FirstOrDefault(c => c.RemovedFromTmdb && string.Equals(c.TmdbId, tmdbId, StringComparison.OrdinalIgnoreCase));
@@ -418,8 +443,12 @@ namespace GapFinder.Api
                 }
                 try
                 {
-                    result.Movies.Add(RemoveFromCollectionCore(movie, tmdbId, collection.Name, touchedBoxSets));
-                    done.Add(present.Id);
+                    var removed = RemoveFromCollectionCore(movie, tmdbId, collection.Name, touchedBoxSets);
+                    result.Movies.Add(removed);
+                    if (!HasNfoError(removed))
+                    {
+                        done.Add(present.Id);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -526,6 +555,19 @@ namespace GapFinder.Api
             }
         }
 
+        /// <summary>A running search would write the results with the old entries again when it ends.</summary>
+        private static void EnsureNoSearchRunning()
+        {
+            if (ScanManager.GetStatus().IsRunning)
+            {
+                throw new ArgumentException("A search is running. Wait until it has finished or cancel it first.");
+            }
+        }
+
+        /// <summary>An NFO could not be changed: Emby would read the collection from it again, so the entry stays listed.</summary>
+        private static bool HasNfoError(RemoveFromCollectionResultDto result) =>
+            result.NfoFiles != null && result.NfoFiles.Any(f => f.Status == "error");
+
         private static bool MatchesCollection(IEnumerable<KeyValuePair<string, string>> providerIds, string itemName, string tmdbId, string name)
         {
             SeriesScanner.CopyIds(providerIds).TryGetValue(nameof(MetadataProviders.Tmdb), out var itemTmdbId);
@@ -566,6 +608,16 @@ namespace GapFinder.Api
             var isJson = string.Equals(request.Format, "json", StringComparison.OrdinalIgnoreCase);
             var delimiter = CsvUtil.DelimiterFromName(request.Delimiter ?? Plugin.Instance.Configuration.CsvDelimiter);
             var ignored = _store.LoadIgnored();
+            var filter = new ExportFilter
+            {
+                Query = (request.Query ?? string.Empty).Trim(),
+                Status = request.Status,
+                IncludeSpecials = request.IncludeSpecials,
+                IncludeUnaired = request.IncludeUnaired,
+                IncludeIgnored = request.IncludeIgnored,
+                OnlyFullSeasons = request.OnlyFullSeasons,
+                UpcomingSeriesIds = new HashSet<string>((request.UpcomingSeriesIds ?? string.Empty).Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase)
+            };
             var stamp = DateTime.Now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture);
 
             byte[] content;
@@ -575,7 +627,7 @@ namespace GapFinder.Api
             if (isMovies)
             {
                 baseName = "missing-movies-" + stamp;
-                var collections = FilterMovies(_store.LoadMovies(), ignored, request.IncludeUnaired, request.IncludeIgnored);
+                var collections = ResultFilter.FilterMovies(_store.LoadMovies(), ignored, filter);
                 rowCount = collections.Sum(c => c.Missing.Count);
                 content = isJson
                     ? Encoding.UTF8.GetBytes(_json.SerializeToString(collections))
@@ -596,7 +648,7 @@ namespace GapFinder.Api
             else
             {
                 baseName = "missing-episodes-" + stamp;
-                var series = FilterSeries(_store.LoadSeries(), ignored, request.IncludeSpecials, request.IncludeUnaired, request.IncludeIgnored);
+                var series = ResultFilter.FilterSeries(_store.LoadSeries(), ignored, filter);
                 rowCount = series.Sum(s => s.Seasons.Sum(x => x.Missing.Count));
                 content = isJson
                     ? Encoding.UTF8.GetBytes(_json.SerializeToString(series))
@@ -611,7 +663,7 @@ namespace GapFinder.Api
                             e.SeasonNumber.ToString(CultureInfo.InvariantCulture),
                             e.EpisodeNumber.ToString(CultureInfo.InvariantCulture),
                             e.EpisodeNumberEnd?.ToString(CultureInfo.InvariantCulture),
-                            FormatCode(e),
+                            ResultFilter.FormatCode(e),
                             e.Name,
                             FormatDate(e.PremiereDate),
                             ResultFilter.IsAired(e) ? "yes" : "no",
@@ -629,69 +681,6 @@ namespace GapFinder.Api
                 ContentBase64 = Convert.ToBase64String(content),
                 RowCount = rowCount
             };
-        }
-
-        /// <summary>Copy of the series with only the visible missing episodes; series without any are dropped.</summary>
-        private static List<SeriesResult> FilterSeries(SeriesResults results, HashSet<string> ignored, bool includeSpecials, bool includeUnaired, bool includeIgnored)
-        {
-            var list = new List<SeriesResult>();
-            foreach (var s in results.Series ?? new List<SeriesResult>())
-            {
-                var seasons = s.Seasons
-                    .Select(season => new SeasonResult
-                    {
-                        SeasonNumber = season.SeasonNumber,
-                        PresentCount = season.PresentCount,
-                        Missing = season.Missing.Where(e => ResultFilter.IsEpisodeVisible(s, e, ignored, includeSpecials, includeUnaired, includeIgnored)).ToList()
-                    })
-                    .Where(season => season.Missing.Count > 0)
-                    .ToList();
-
-                if (seasons.Count > 0)
-                {
-                    list.Add(new SeriesResult
-                    {
-                        Id = s.Id,
-                        Name = s.Name,
-                        Year = s.Year,
-                        Status = s.Status,
-                        LibraryName = s.LibraryName,
-                        ProviderIds = s.ProviderIds,
-                        Seasons = seasons
-                    });
-                }
-            }
-            return list;
-        }
-
-        private static List<CollectionResult> FilterMovies(MovieResults results, HashSet<string> ignored, bool includeUnreleased, bool includeIgnored)
-        {
-            // Collections without a movie that really belongs to them on TMDB (or was accepted as assignment) are
-            // hidden on the page too - see buildMoviesView in gapfinder-app.js.
-            return (results.Collections ?? new List<CollectionResult>())
-                .Where(c => !c.RemovedFromTmdb)
-                .Select(c => new { Collection = c, Present = ResultFilter.PresentWithAccepted(c, ignored) })
-                .Where(x => x.Present.Count > 0)
-                .Select(x => x.Collection)
-                .Select(c => new CollectionResult
-                {
-                    TmdbId = c.TmdbId,
-                    Name = c.Name,
-                    Present = ResultFilter.PresentWithAccepted(c, ignored),
-                    Missing = c.Missing.Where(m => ResultFilter.IsMovieVisible(c, m, ignored, includeUnreleased, includeIgnored)).ToList()
-                })
-                .Where(c => c.Missing.Count > 0)
-                .ToList();
-        }
-
-        private static string FormatCode(MissingEpisode e)
-        {
-            var code = string.Format(CultureInfo.InvariantCulture, "S{0:00}E{1:00}", e.SeasonNumber, e.EpisodeNumber);
-            if (e.EpisodeNumberEnd.HasValue && e.EpisodeNumberEnd.Value > e.EpisodeNumber)
-            {
-                code += string.Format(CultureInfo.InvariantCulture, "-E{0:00}", e.EpisodeNumberEnd.Value);
-            }
-            return code;
         }
 
         private static string FormatDate(DateTimeOffset? date) =>

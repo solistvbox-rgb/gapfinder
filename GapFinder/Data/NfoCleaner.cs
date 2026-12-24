@@ -25,6 +25,10 @@ namespace GapFinder.Data
             @"[ \t]*<set\b(?<attrs>[^>]*?)(?:/>|>(?<inner>.*?)</set\s*>)[ \t]*(?:\r?\n)?",
             RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        // Throws on bytes that are not UTF-8 (e.g. a Windows-1252 NFO) instead of replacing them by U+FFFD, which would
+        // damage umlauts when the file is written back.
+        private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
         private static readonly Regex TmdbAttr = new Regex(@"\btmdbcolid\s*=\s*[""'](?<id>[^""']*)[""']", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex NameElement = new Regex(@"<name\b[^>]*>(?<name>.*?)</name\s*>", RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -92,7 +96,7 @@ namespace GapFinder.Data
             {
                 var bytes = File.ReadAllBytes(path);
                 var hasBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
-                var text = new UTF8Encoding(false).GetString(bytes, hasBom ? 3 : 0, bytes.Length - (hasBom ? 3 : 0));
+                var text = StrictUtf8.GetString(bytes, hasBom ? 3 : 0, bytes.Length - (hasBom ? 3 : 0));
 
                 var removedCount = 0;
                 var cleaned = SetBlock.Replace(text, match =>
@@ -123,7 +127,14 @@ namespace GapFinder.Data
                 try
                 {
                     File.WriteAllBytes(tmp, output);
+                    // Overwrite instead of replacing the file: keeps its owner and permissions (NAS).
                     File.Copy(tmp, path, true);
+                }
+                catch (Exception)
+                {
+                    // E.g. disk full halfway: put the original content back (the backup exists as well).
+                    RestoreIfChanged(path, bytes);
+                    throw;
                 }
                 finally
                 {
@@ -145,6 +156,12 @@ namespace GapFinder.Data
                     path, removedCount, collectionTmdbId, result.BackupPath);
                 result.Status = "removed";
             }
+            catch (DecoderFallbackException)
+            {
+                _logger.Error("[GapFinder] NFO {0} was not changed: it is not saved as UTF-8.", path);
+                result.Status = "error";
+                result.Message = "the file is not saved as UTF-8 and was not changed - please remove the <set> entry by hand, then start a new search";
+            }
             catch (Exception ex)
             {
                 _logger.Error("[GapFinder] NFO {0} could not be cleaned: {1}", path, ex.Message);
@@ -152,6 +169,21 @@ namespace GapFinder.Data
                 result.Message = ex.Message;
             }
             return result;
+        }
+
+        private void RestoreIfChanged(string path, byte[] original)
+        {
+            try
+            {
+                if (!File.ReadAllBytes(path).SequenceEqual(original))
+                {
+                    File.WriteAllBytes(path, original);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("[GapFinder] NFO {0} could not be restored, please use the backup: {1}", path, ex.Message);
+            }
         }
 
         /// <summary>Matches by tmdbcolid; old entries without an id are matched by name.</summary>

@@ -161,7 +161,7 @@ All routes require an administrator.
 | POST | `/GapFinder/Collections/RemoveRemoved` | Remove a collection deleted on TMDB from all movies naming it |
 | POST | `/GapFinder/Collections/EmbyCollections` | Look up the Emby collections of movie collections (read-only) |
 | POST | `/GapFinder/Ignore` | Ignore `Keys[]` or show them again |
-| GET | `/GapFinder/Export` | `Type=series\|movies`, `Format=csv\|json`, filter switches |
+| GET | `/GapFinder/Export` | `Type=series\|movies`, `Format=csv\|json` and the filters of the page (`Query`, `Status`, `OnlyFullSeasons`, `UpcomingSeriesIds`, `IncludeSpecials`, `IncludeUnaired`, `IncludeIgnored`) |
 
 ## License
 

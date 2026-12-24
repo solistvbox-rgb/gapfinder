@@ -20,6 +20,8 @@
             tab: 'series',
             status: null,
             pollTimer: null,
+            // Changes with every start/stop of the polling; answers of an older run are ignored.
+            pollRun: 0,
             // showUpcoming: series whose upcoming/undated episodes are shown via "+N upcoming" (this page view only).
             series: { results: null, ignored: new Set(), open: new Set(), showUpcoming: new Set(), limit: PAGE_SIZE },
             // openDetails: expanded hint lists at the bottom of the collections tab ("removed"/"wrong") stay open after re-rendering.
@@ -304,29 +306,36 @@
             apiPost('GapFinder/Scan/Cancel').then(applyStatus).catch(function () { $('#gfCancelBtn').disabled = false; });
         }
 
-        function startPolling() {
+        // The next request is sent only after the previous answer: with overlapping requests an old "running" answer
+        // could arrive after the last one and the page would show a running search forever.
+        function startPolling(delay) {
             stopPolling();
-            state.pollTimer = setInterval(pollStatus, 1000);
+            var run = state.pollRun;
+            state.pollTimer = setTimeout(function () { pollStatus(run); }, delay === undefined ? 1000 : delay);
         }
 
         function stopPolling() {
+            state.pollRun++;
             if (state.pollTimer) {
-                clearInterval(state.pollTimer);
+                clearTimeout(state.pollTimer);
                 state.pollTimer = null;
             }
         }
 
-        function pollStatus() {
+        function pollStatus(run) {
             apiGet('GapFinder/Status').then(function (status) {
+                if (run !== state.pollRun) { return; }
                 var wasRunning = state.status && state.status.IsRunning;
                 applyStatus(status);
-                if (!status.IsRunning) {
+                if (status.IsRunning) {
+                    startPolling();
+                } else {
                     stopPolling();
                     if (wasRunning && !status.WasCancelled && !status.LastError) {
                         reloadAfterScan(status);
                     }
                 }
-            }).catch(function () { /* next attempt on the next tick */ });
+            }).catch(function () { if (run === state.pollRun) { startPolling(); } });
         }
 
         function applyStatus(status) {
@@ -448,8 +457,11 @@
             }
 
             apiPost('GapFinder/Collections/RemoveMovie', { MovieId: movieId, CollectionTmdbId: collectionTmdbId, CollectionName: c.Name }).then(function (r) {
-                c.WronglyAssigned = (c.WronglyAssigned || []).filter(function (m) { return m.Id !== movieId; });
-                state.movies.ignored.delete(keys.assignment(movieId, collectionTmdbId));
+                // With an NFO error the entry stays listed (also on the server): Emby would read the collection again.
+                if (!hasNfoError(r)) {
+                    c.WronglyAssigned = (c.WronglyAssigned || []).filter(function (m) { return m.Id !== movieId; });
+                    state.movies.ignored.delete(keys.assignment(movieId, collectionTmdbId));
+                }
                 renderMovies();
                 // A collection that became empty was deleted - look up the links again.
                 loadEmbyCollections();
@@ -459,8 +471,14 @@
             });
         }
 
+        function hasNfoError(r) {
+            return (r.NfoFiles || []).some(function (f) { return f.Status === 'error'; });
+        }
+
         function removeResultText(movieName, collectionName, r) {
-            var lines = ['"' + movieName + '" removed from "' + collectionName + '".', ''];
+            var lines = [hasNfoError(r)
+                ? '"' + movieName + '" was NOT completely removed from "' + collectionName + '": the NFO file still names the collection, so the entry stays in the list.'
+                : '"' + movieName + '" removed from "' + collectionName + '".', ''];
             lines.push('Emby database: ' + (r.DatabaseUpdated ? 'collection info removed' : 'no collection info found'));
             movieResultLines(r, '').forEach(function (l) { lines.push(l); });
             deletedBoxSetLines(r.DeletedBoxSets).forEach(function (l) { lines.push(l); });
@@ -703,11 +721,13 @@
         function radarrButtonHtml(m) {
             if (arrMode('Radarr') !== 'Api') { return arrLinkHtml('Radarr', 'tmdb:' + m.TmdbId); }
             var st = state.radarrStatus[m.TmdbId];
+            var button = '<button type="button" class="gf-btn small link" data-radarr-add="' + esc(m.TmdbId) + '" title="Add this movie to Radarr">Send to Radarr</button>';
             if (st) {
                 var cls = st.Status === 'error' ? 'gf-error' : 'gf-ok-text';
-                return '<span class="gf-arr-status ' + cls + '" title="' + esc(st.Message || '') + '">Radarr: ' + esc(st.Message || st.Status) + '</span>';
+                return '<span class="gf-arr-status ' + cls + '" title="' + esc(st.Message || '') + '">Radarr: ' + esc(st.Message || st.Status) + '</span>' +
+                    (st.Status === 'error' ? button : '');
             }
-            return '<button type="button" class="gf-btn small link" data-radarr-add="' + esc(m.TmdbId) + '" title="Add this movie to Radarr">Send to Radarr</button>';
+            return button;
         }
 
         function addToRadarr(tmdbIds, label, confirmed) {
@@ -943,7 +963,7 @@
 
             var html = providerWarningsHtml(res.Warnings);
             if (!view.list.length) {
-                html = '<div class="gf-empty">Nothing missing with the current filters.</div>';
+                html += '<div class="gf-empty">Nothing missing with the current filters.</div>';
             }
             // The library only matters when the cards come from more than one.
             var showLibrary = new Set(view.list.map(function (x) { return x.s.LibraryName || ''; })).size > 1;
@@ -1197,7 +1217,7 @@
 
             var html = providerWarningsHtml(res.Warnings);
             if (!view.list.length) {
-                html = '<div class="gf-empty">Nothing missing with the current filters.</div>';
+                html += '<div class="gf-empty">Nothing missing with the current filters.</div>';
             }
             shown.forEach(function (x) { html += collectionCardHtml(x); });
             if (view.list.length > shown.length) {
@@ -1265,13 +1285,21 @@
         // Export
         // =================================================================
         function exportResults(type, format) {
+            // All filters of the tab, so the file contains exactly what the page shows (see ResultFilter).
+            var f = type === 'series' ? seriesFilters() : movieFilters();
             var params = {
                 Type: type,
                 Format: format,
-                IncludeIgnored: type === 'series' ? $('#gfSeriesIgnored').checked : $('#gfMoviesIgnored').checked,
-                IncludeSpecials: $('#gfSpecials').checked,
-                IncludeUnaired: type === 'series' ? $('#gfUnaired').checked : $('#gfUnreleased').checked
+                Query: f.query,
+                IncludeIgnored: f.showIgnored,
+                IncludeUnaired: type === 'series' ? f.unaired : f.unreleased
             };
+            if (type === 'series') {
+                params.IncludeSpecials = f.specials;
+                params.Status = f.status;
+                params.OnlyFullSeasons = f.onlyFullSeasons;
+                params.UpcomingSeriesIds = Array.from(state.series.showUpcoming).join(',');
+            }
             apiGet('GapFinder/Export', params).then(function (res) {
                 downloadBase64(res.ContentBase64, res.FileName, res.ContentType);
             }).catch(function (err) {
@@ -1546,8 +1574,7 @@
                 // Query the status at once: if a search was running when the page was left, pollStatus reloads the
                 // results when it ends.
                 if (state.status && state.status.IsRunning) {
-                    pollStatus();
-                    startPolling();
+                    startPolling(0);
                 }
             },
             onPause: function () {

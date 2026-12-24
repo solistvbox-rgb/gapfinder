@@ -37,6 +37,7 @@ namespace GapFinder.Scanning
         private readonly HashSet<string> _allTmdbIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _allImdbIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Movie> _moviesByTmdbId = new Dictionary<string, Movie>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Movie> _moviesByImdbId = new Dictionary<string, Movie>(StringComparer.OrdinalIgnoreCase);
 
         /// <param name="cache">Saved provider answers (null = none); new answers are added to it.</param>
         /// <param name="useCache">false = ask TMDB for every movie and collection ("Ignore cache").</param>
@@ -82,6 +83,10 @@ namespace GapFinder.Scanning
                 if (!string.IsNullOrEmpty(imdb))
                 {
                     _allImdbIds.Add(imdb);
+                    if (!_moviesByImdbId.ContainsKey(imdb))
+                    {
+                        _moviesByImdbId[imdb] = movie;
+                    }
                 }
             }
 
@@ -422,7 +427,16 @@ namespace GapFinder.Scanning
                     || (!string.IsNullOrEmpty(imdb) && _allImdbIds.Contains(imdb));
                 if (isPresent)
                 {
-                    if (!string.IsNullOrEmpty(tmdb) && _moviesByTmdbId.TryGetValue(tmdb, out var local) && presentIds.Add(local.InternalId))
+                    Movie local = null;
+                    if (!string.IsNullOrEmpty(tmdb))
+                    {
+                        _moviesByTmdbId.TryGetValue(tmdb, out local);
+                    }
+                    if (local == null && !string.IsNullOrEmpty(imdb))
+                    {
+                        _moviesByImdbId.TryGetValue(imdb, out local);
+                    }
+                    if (local != null && presentIds.Add(local.InternalId))
                     {
                         result.Present.Add(ToPresent(local));
                     }
@@ -447,6 +461,15 @@ namespace GapFinder.Scanning
             {
                 if (presentIds.Contains(movie.InternalId))
                 {
+                    continue;
+                }
+                // Only an IMDb id, but TMDB's parts have none: not comparable, so not "wrong". Same title and year = this
+                // part is not missing.
+                if (canVerify && partImdbIds.Count == 0 && string.IsNullOrEmpty(movie.GetProviderId(MetadataProviders.Tmdb)))
+                {
+                    presentIds.Add(movie.InternalId);
+                    result.Present.Add(ToPresent(movie));
+                    result.Missing.RemoveAll(m => m.Year.HasValue && m.Year == movie.ProductionYear && string.Equals(m.Name, movie.Name, StringComparison.OrdinalIgnoreCase));
                     continue;
                 }
                 if (canVerify && !IsPartOf(movie, partTmdbIds, partImdbIds))

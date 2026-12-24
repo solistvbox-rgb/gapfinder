@@ -204,9 +204,13 @@ namespace GapFinder.Arr
                         // overflow at int.MaxValue and the loop would never end.
                         last = episode.EpisodeNumber;
                     }
+                    var differentNumbering = false;
                     for (var n = episode.EpisodeNumber; n <= last; n++)
                     {
-                        var match = Match(sonarrEpisodes, episode, n, out var byDateOrTitle);
+                        // E01-E02 and E01 has another number in Sonarr: E02 by number would be the wrong episode.
+                        var byDateOrTitle = false;
+                        var match = differentNumbering ? null : Match(sonarrEpisodes, episode, n, out byDateOrTitle);
+                        differentNumbering |= byDateOrTitle;
                         if (match == null)
                         {
                             result.Unmatched.Add(string.Format(CultureInfo.InvariantCulture, "S{0:00}E{1:00} {2}", episode.SeasonNumber, n, episode.Name));
@@ -259,7 +263,8 @@ namespace GapFinder.Arr
 
         /// <summary>
         /// Sonarr numbers episodes like TheTVDB; the Emby library may differ (TMDB, DVD, absolute). Therefore:
-        /// 1. same season/number - but only if date or title do not contradict;
+        /// 1. same season/number - but only if date or title do not contradict, and no other episode of the season
+        ///    has exactly this title (seasons released on one day: the date cannot tell a different numbering);
         /// 2. otherwise a unique episode with the same title, or the same date (+/- 1 day) in the same season.
         /// Not unique => null (not sent).
         /// </summary>
@@ -272,7 +277,9 @@ namespace GapFinder.Arr
             var sameNumber = sonarr.FirstOrDefault(e => e.seasonNumber == episode.SeasonNumber && e.episodeNumber == number);
             if (sameNumber != null && !Contradicts(sameNumber, date, title))
             {
-                return sameNumber;
+                var sameTitle = number == episode.EpisodeNumber ? OtherEpisodeWithTitle(sonarr, sameNumber, date, title) : null;
+                byDateOrTitle = sameTitle != null;
+                return sameTitle ?? sameNumber;
             }
 
             // For multi-episode files (E01-E02) only the first number is matched by date/title.
@@ -291,6 +298,24 @@ namespace GapFinder.Arr
                 return candidates[0];
             }
             return null;
+        }
+
+        /// <summary>
+        /// The only episode of the season with exactly this title, if the episode with the same number has another
+        /// title; null otherwise or if its date clearly differs.
+        /// </summary>
+        private static SonarrEpisode OtherEpisodeWithTitle(List<SonarrEpisode> sonarr, SonarrEpisode sameNumber, DateTime? date, string title)
+        {
+            if (title.Length < 4 || NormalizeTitle(sameNumber.title) == title)
+            {
+                return null;
+            }
+            var others = sonarr.Where(e => e.seasonNumber == sameNumber.seasonNumber && NormalizeTitle(e.title) == title).ToList();
+            if (others.Count != 1 || (date.HasValue && ParseAirDate(others[0]).HasValue && !SameDay(others[0], date.Value, 2)))
+            {
+                return null;
+            }
+            return others[0];
         }
 
         private static bool Contradicts(SonarrEpisode e, DateTime? date, string title)

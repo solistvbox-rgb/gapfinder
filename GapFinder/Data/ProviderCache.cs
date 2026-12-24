@@ -217,11 +217,12 @@ namespace GapFinder.Data
                 return;
             }
             var limit = DateTime.UtcNow.AddDays(-365);
+            // Null entries only come from a damaged file.
             var data = new ProviderCacheData
             {
-                Series = Series.Where(e => e.Value.FetchedUtc > limit).ToDictionary(e => e.Key, e => e.Value),
-                Movies = Movies.Where(e => e.Value.FetchedUtc > limit).ToDictionary(e => e.Key, e => e.Value),
-                Collections = Collections.Where(e => e.Value.FetchedUtc > limit).ToDictionary(e => e.Key, e => e.Value)
+                Series = Series.Where(e => e.Value?.FetchedUtc > limit).ToDictionary(e => e.Key, e => e.Value),
+                Movies = Movies.Where(e => e.Value?.FetchedUtc > limit).ToDictionary(e => e.Key, e => e.Value),
+                Collections = Collections.Where(e => e.Value?.FetchedUtc > limit).ToDictionary(e => e.Key, e => e.Value)
             };
             lock (FileSync)
             {
@@ -231,11 +232,7 @@ namespace GapFinder.Data
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
                     var tmp = path + ".tmp";
                     json.SerializeToFile(data, tmp);
-                    if (File.Exists(path))
-                    {
-                        File.Delete(path);
-                    }
-                    File.Move(tmp, path);
+                    ResultStore.ReplaceFile(tmp, path);
                 }
                 catch (Exception ex)
                 {
