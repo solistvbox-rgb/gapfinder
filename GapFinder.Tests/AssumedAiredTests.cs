@@ -49,6 +49,30 @@ namespace GapFinder.Tests
             Assert.True(Find(seasons, 0, 3).AssumedAired);
         }
 
+        /// <summary>One-Punch Man: Emby still said "Ended" when the second half of season 3 was announced.</summary>
+        [Fact]
+        public void Ended_series_with_a_future_episode_is_not_treated_as_ended()
+        {
+            var seasons = Seasons((0, 16, null), (3, 5, null), (3, 13, D(2027, 1, 9)), (3, 15, null));
+            var provider = new[] { (0, 16, (DateTimeOffset?)null), (3, 5, (DateTimeOffset?)null), (3, 12, D(2025, 12, 28)), (3, 13, D(2027, 1, 9)), (3, 15, (DateTimeOffset?)null) };
+
+            SeriesScanner.MarkAssumedAired(seasons, true, provider, Today);
+
+            Assert.False(ResultFilter.IsAired(Find(seasons, 3, 15)));
+            Assert.False(ResultFilter.IsAired(Find(seasons, 0, 16)));
+            Assert.True(ResultFilter.IsAired(Find(seasons, 3, 5)));
+        }
+
+        [Fact]
+        public void Episode_airing_today_does_not_reopen_an_ended_series()
+        {
+            var seasons = Seasons((2, 9, null));
+
+            SeriesScanner.MarkAssumedAired(seasons, true, new[] { (2, 8, D(2026, 11, 5)), (2, 9, (DateTimeOffset?)null) }, Today);
+
+            Assert.True(Find(seasons, 2, 9).AssumedAired);
+        }
+
         [Fact]
         public void Announced_episodes_of_a_running_series_stay_upcoming()
         {

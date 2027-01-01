@@ -27,6 +27,17 @@ namespace GapFinder.Tests
         }
 
         [Fact]
+        public void Ended_series_with_announced_episodes_is_always_fetched()
+        {
+            var list = Episodes(1);
+            list.Episodes.Add(new CachedEpisode { Season = 3, Number = 12, PremiereDate = new DateTimeOffset(2025, 12, 28, 0, 0, 0, TimeSpan.Zero) });
+            Assert.True(CachePolicy.CanReuseEpisodes(list, "Ended", "Tvdb", "123", "de-CH", "s1", Now));
+
+            list.Episodes.Add(new CachedEpisode { Season = 3, Number = 13, PremiereDate = new DateTimeOffset(2027, 1, 9, 0, 0, 0, TimeSpan.Zero) });
+            Assert.False(CachePolicy.CanReuseEpisodes(list, "Ended", "Tvdb", "123", "de-CH", "s1", Now));
+        }
+
+        [Fact]
         public void Continuing_series_is_always_fetched()
         {
             Assert.False(CachePolicy.CanReuseEpisodes(Episodes(1), "Continuing", "Tvdb", "123", "de-CH", "s1", Now));

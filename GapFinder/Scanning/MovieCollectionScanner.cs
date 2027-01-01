@@ -57,6 +57,10 @@ namespace GapFinder.Scanning
             public string Name { get; set; }
             public LibraryOptions LibraryOptions { get; set; }
             public List<Movie> LocalMembers { get; } = new List<Movie>();
+            /// <summary>Members TMDB itself assigns to the collection (the movie's own TMDB data, not only Emby/NFO).</summary>
+            public HashSet<long> ConfirmedByTmdb { get; } = new HashSet<long>();
+            /// <summary>Members whose TMDB data could not be loaded - unknown whether they belong to the collection.</summary>
+            public HashSet<long> LookupFailed { get; } = new HashSet<long>();
         }
 
         /// <summary>Movies of the selected libraries (without duplicates) and the stock of all movies for matching.</summary>
@@ -159,7 +163,9 @@ namespace GapFinder.Scanning
             {
                 var libraryOptions = _libraryManager.GetLibraryOptions(movie);
                 var collections = new List<CollectionRef>();
+                var confirmed = new List<CollectionRef>();
                 var error = false;
+                var lookupFailed = false;
 
                 // Both sources: Emby's imported entry is missing when the movie's metadata was never refreshed, and
                 // the provider finds nothing without a TMDB/IMDb id. Duplicates are merged by TMDB collection id.
@@ -181,7 +187,8 @@ namespace GapFinder.Scanning
                 }
                 try
                 {
-                    Merge(collections, await GetCollectionsFromProviderAsync(movie, libraryOptions, token).ConfigureAwait(false));
+                    confirmed = await GetCollectionsFromProviderAsync(movie, libraryOptions, token).ConfigureAwait(false);
+                    Merge(collections, confirmed);
                 }
                 catch (OperationCanceledException)
                 {
@@ -191,6 +198,7 @@ namespace GapFinder.Scanning
                 {
                     _logger.Warn("[GapFinder] The collection of '{0}' could not be looked up at TheMovieDb: {1}", movie.Name, ex.Message);
                     error = true;
+                    lookupFailed = true;
                 }
                 // Only a failure if no source delivered anything - one working source is enough.
                 var failed = error && collections.Count == 0;
@@ -205,6 +213,14 @@ namespace GapFinder.Scanning
                             candidates[collection.TmdbId] = candidate;
                         }
                         candidate.LocalMembers.Add(movie);
+                        if (lookupFailed)
+                        {
+                            candidate.LookupFailed.Add(movie.InternalId);
+                        }
+                        else if (confirmed.Any(c => string.Equals(c.TmdbId, collection.TmdbId, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            candidate.ConfirmedByTmdb.Add(movie.InternalId);
+                        }
                     }
                 }
                 report(movie.Name, failed);
@@ -349,7 +365,9 @@ namespace GapFinder.Scanning
                 .Where(id => !string.IsNullOrEmpty(id)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
             if (_cache != null && _useCache && _cache.Collections.TryGetValue(candidate.TmdbId, out var cached)
-                && CachePolicy.CanReuseCollectionParts(cached, memberIds, language, candidate.TmdbId, DateTime.UtcNow, CalendarDate.Today))
+                && CachePolicy.CanReuseCollectionParts(cached, memberIds, language, candidate.TmdbId, DateTime.UtcNow, CalendarDate.Today)
+                // An incomplete answer saved by an older version is asked again.
+                && (cached.NotFound || FindLostMembers(cached.Parts, candidate).Count == 0))
             {
                 Interlocked.Increment(ref _cache.CollectionsReused);
                 if (cached.NotFound)
@@ -368,7 +386,13 @@ namespace GapFinder.Scanning
                     var fetched = await _providerManager.GetAllItems(boxSet, boxSetOptions, token).ConfigureAwait(false);
                     parts = (fetched ?? new MediaBrowser.Model.Providers.RemoteSearchResult[0]).Select(ToCachedPart).ToList();
                     CountFetchedCollection();
-                    if (_cache != null && parts.Count > 0)
+                    var lost = FindLostMembers(parts, candidate);
+                    if (lost.Count > 0)
+                    {
+                        return Incomplete(result, candidate, lost);
+                    }
+                    // Not saved while a member could not be checked: the answer may be incomplete, too.
+                    if (_cache != null && parts.Count > 0 && candidate.LookupFailed.Count == 0)
                     {
                         _cache.Collections[candidate.TmdbId] = new CachedCollectionParts { FetchedUtc = DateTime.UtcNow, Language = language, Parts = parts, LocalMemberIds = memberIds };
                     }
@@ -472,7 +496,7 @@ namespace GapFinder.Scanning
                     result.Missing.RemoveAll(m => m.Year.HasValue && m.Year == movie.ProductionYear && string.Equals(m.Name, movie.Name, StringComparison.OrdinalIgnoreCase));
                     continue;
                 }
-                if (canVerify && !IsPartOf(movie, partTmdbIds, partImdbIds))
+                if (canVerify && !candidate.LookupFailed.Contains(movie.InternalId) && !IsPartOf(movie, partTmdbIds, partImdbIds))
                 {
                     result.WronglyAssigned.Add(ToPresent(movie));
                     continue;
@@ -547,6 +571,44 @@ namespace GapFinder.Scanning
                     }
                 }
             };
+        }
+
+        /// <summary>
+        /// Movies missing in the parts although TMDB's own movie data assigns them to the collection. TMDB sometimes
+        /// answers with cut-off data (HTTP 200) that Emby reads without an error; the remaining parts look like a
+        /// complete collection, and real parts would be listed as assigned to a wrong collection.
+        /// </summary>
+        private static List<Movie> FindLostMembers(List<CachedPart> parts, CollectionCandidate candidate)
+        {
+            if (parts == null || parts.Count == 0)
+            {
+                return new List<Movie>();
+            }
+            var tmdbIds = new HashSet<string>(parts.Select(p => p.TmdbId).Where(id => !string.IsNullOrEmpty(id)), StringComparer.OrdinalIgnoreCase);
+            var imdbIds = new HashSet<string>(parts.Select(p => p.ImdbId).Where(id => !string.IsNullOrEmpty(id)), StringComparer.OrdinalIgnoreCase);
+            // Without a TMDB id a movie is only comparable if the parts have IMDb ids.
+            return candidate.LocalMembers.Where(m => candidate.ConfirmedByTmdb.Contains(m.InternalId)
+                && (imdbIds.Count > 0 || !string.IsNullOrEmpty(m.GetProviderId(MetadataProviders.Tmdb)))
+                && !IsPartOf(m, tmdbIds, imdbIds)).ToList();
+        }
+
+        /// <summary>Reported like a collection that could not be loaded: nothing missing, nothing wrongly assigned.</summary>
+        private CollectionResult Incomplete(CollectionResult result, CollectionCandidate candidate, List<Movie> lost)
+        {
+            var names = string.Join(", ", lost.Select(m => m.Name));
+            _logger.Warn("[GapFinder] Collection '{0}' ({1}): incomplete answer from TheMovieDb, it lacks: {2}", candidate.Name, candidate.TmdbId, names);
+            if (_cache != null)
+            {
+                _cache.Collections.TryRemove(candidate.TmdbId, out _);
+                // If TMDB really took the movie out of the collection, its saved answer is outdated: ask again next time.
+                foreach (var movie in lost)
+                {
+                    _cache.Movies.TryRemove(ProviderCache.MovieKey(movie.GetProviderId(MetadataProviders.Tmdb), movie.GetProviderId(MetadataProviders.Imdb)), out _);
+                }
+            }
+            result.Error = "TMDB's answer is incomplete, it lacks: " + names + ". Please search again in a few hours.";
+            result.Present = candidate.LocalMembers.Select(ToPresent).OrderBy(m => m.Year ?? int.MaxValue).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            return result;
         }
 
         private static bool IsPartOf(Movie movie, HashSet<string> partTmdbIds, HashSet<string> partImdbIds)

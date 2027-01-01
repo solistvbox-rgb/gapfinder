@@ -99,9 +99,15 @@ namespace GapFinder.Data
 
         public static bool IsEnded(string status) => string.Equals(status, "Ended", StringComparison.OrdinalIgnoreCase);
 
+        /// <summary>An episode dated after this day: new episodes are announced, so the list still changes even if Emby's
+        /// (outdated) status is "Ended".</summary>
+        public static bool HasEpisodeAfter(IEnumerable<CachedEpisode> episodes, DateTime day) =>
+            episodes != null && episodes.Any(e => e?.PremiereDate != null && e.PremiereDate.Value.UtcDateTime.Date > day.Date);
+
         public static bool CanReuseEpisodes(CachedEpisodeList entry, string status, string provider, string providerSeriesId, string language, string key, DateTime nowUtc) =>
             entry != null
             && IsEnded(status) && IsEnded(entry.Status)
+            && !HasEpisodeAfter(entry.Episodes, entry.FetchedUtc)
             && string.Equals(entry.Provider, provider, StringComparison.OrdinalIgnoreCase)
             && !string.IsNullOrEmpty(providerSeriesId) && string.Equals(entry.ProviderSeriesId, providerSeriesId, StringComparison.OrdinalIgnoreCase)
             && SameLanguage(entry.Language, language)

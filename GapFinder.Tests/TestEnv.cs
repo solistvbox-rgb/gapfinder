@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml.Serialization;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Serialization;
@@ -23,6 +24,9 @@ namespace GapFinder.Tests
         public string DataPath => Path.Combine(Root, "data");
         public Plugin Plugin { get; }
 
+        /// <summary>Called before the settings file is written; an exception is a failed write.</summary>
+        public Action BeforeSave { get; set; } = () => { };
+
         public TestEnv()
         {
             Root = Path.Combine(Path.GetTempPath(), "gf-tests-" + Guid.NewGuid().ToString("N"));
@@ -39,10 +43,20 @@ namespace GapFinder.Tests
 
             var xml = Substitute.For<IXmlSerializer>();
             xml.DeserializeFromFile(Arg.Any<Type>(), Arg.Any<string>()).Returns(_ => new PluginConfiguration());
+            xml.When(x => x.SerializeToFile(Arg.Any<object>(), Arg.Any<string>())).Do(call =>
+            {
+                // Like Emby: the file is emptied first, then written.
+                using (var file = new FileStream(call.ArgAt<string>(1), FileMode.Create))
+                {
+                    BeforeSave();
+                    new XmlSerializer(typeof(PluginConfiguration)).Serialize(file, call.ArgAt<object>(0));
+                }
+            });
 
             Plugin = new Plugin(paths, xml, Logs());
             // Emby sets this when loading the DLL; it determines ConfigurationFilePath ("GapFinder.xml") among others.
             Plugin.SetAttributes(Path.Combine(Root, "plugins", "GapFinder.dll"), Path.Combine(Root, "plugins", "GapFinder"), new Version(1, 0, 0, 0));
+            Plugin.SetStartupInfo(path => Directory.CreateDirectory(path));
             SetUninstalling(false);
 
             // BaseItem.ContainingFolderPath uses Emby's static IFileSystem.
@@ -54,6 +68,17 @@ namespace GapFinder.Tests
                 {
                     p.SetValue(null, fs);
                 }
+            }
+        }
+
+        public string SavedXml => File.Exists(Plugin.ConfigurationFilePath) ? File.ReadAllText(Plugin.ConfigurationFilePath) : null;
+
+        /// <summary>The settings as they are on disk.</summary>
+        public PluginConfiguration SavedConfiguration()
+        {
+            using (var reader = new StringReader(SavedXml))
+            {
+                return (PluginConfiguration)new XmlSerializer(typeof(PluginConfiguration)).Deserialize(reader);
             }
         }
 

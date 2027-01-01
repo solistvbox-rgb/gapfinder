@@ -67,5 +67,8 @@ namespace GapFinder
 
         /// <summary>Start a search right after adding.</summary>
         public bool RadarrSearchNow { get; set; } = true;
+
+        /// <summary>A copy with all settings (see Plugin.ChangeConfiguration).</summary>
+        internal PluginConfiguration Copy() => (PluginConfiguration)MemberwiseClone();
     }
 }

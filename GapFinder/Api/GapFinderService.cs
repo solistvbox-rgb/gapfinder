@@ -86,37 +86,15 @@ namespace GapFinder.Api
         {
             EnsureNotUninstalling();
 
-            var config = Plugin.Instance.Configuration;
-            var sonarr = NormalizeService(request.Sonarr, "Sonarr");
-            var radarr = NormalizeService(request.Radarr, "Radarr");
-
             // API keys: a new key is stored encrypted, empty keeps the old key, ClearApiKey removes it.
-            RequireKeyForNewAddress("Sonarr", request.Sonarr, sonarr.Url, config.SonarrUrl, config.SonarrApiKey);
-            RequireKeyForNewAddress("Radarr", request.Radarr, radarr.Url, config.RadarrUrl, config.RadarrApiKey);
-            var sonarrKey = NewProtectedKey(request.Sonarr, config.SonarrApiKey);
-            var radarrKey = NewProtectedKey(request.Radarr, config.RadarrApiKey);
-            ValidateApiMode("Sonarr", sonarr, sonarrKey);
-            ValidateApiMode("Radarr", radarr, radarrKey);
-
-            config.LogLevel = LogLevels.Normalize(request.LogLevel);
-            config.SonarrEnabled = sonarr.Enabled;
-            config.SonarrMode = sonarr.Mode;
-            config.SonarrUrl = sonarr.Url;
-            config.SonarrApiKey = sonarrKey;
-            config.SonarrSearchNow = sonarr.SearchNow;
-            config.RadarrEnabled = radarr.Enabled;
-            config.RadarrMode = radarr.Mode;
-            config.RadarrUrl = radarr.Url;
-            config.RadarrApiKey = radarrKey;
-            config.RadarrSearchNow = radarr.SearchNow;
-            config.RadarrQualityProfileId = radarr.QualityProfileId;
-            config.RadarrQualityProfileName = radarr.QualityProfileName ?? string.Empty;
-            config.RadarrRootFolder = radarr.RootFolder ?? string.Empty;
-            config.RadarrMinimumAvailability = radarr.MinimumAvailability;
-            Plugin.Instance.SaveConfiguration();
+            var config = Plugin.Instance.ChangeConfiguration((updated, saved) =>
+            {
+                updated.LogLevel = LogLevels.Normalize(request.LogLevel);
+                ArrSettings.Apply(updated, saved, request.Sonarr, request.Radarr);
+            });
 
             _logger.Info("[GapFinder] Options saved (logging: {0}, Sonarr: {1}, Radarr: {2}).",
-                config.LogLevel, sonarr.Enabled ? sonarr.Mode : "off", radarr.Enabled ? radarr.Mode : "off");
+                config.LogLevel, config.SonarrEnabled ? config.SonarrMode : "off", config.RadarrEnabled ? config.RadarrMode : "off");
             return ToOptionsDto(config);
         }
 
@@ -128,7 +106,7 @@ namespace GapFinder.Api
                 Sonarr = new ArrServiceDto
                 {
                     Enabled = config.SonarrEnabled,
-                    Mode = NormalizeMode(config.SonarrMode),
+                    Mode = ArrSettings.NormalizeMode(config.SonarrMode),
                     Url = config.SonarrUrl ?? string.Empty,
                     HasApiKey = SecretProtector.Unprotect(config.SonarrApiKey) != null,
                     ApiKeyUnreadable = SecretProtector.IsProtected(config.SonarrApiKey) && SecretProtector.Unprotect(config.SonarrApiKey) == null,
@@ -137,7 +115,7 @@ namespace GapFinder.Api
                 Radarr = new ArrServiceDto
                 {
                     Enabled = config.RadarrEnabled,
-                    Mode = NormalizeMode(config.RadarrMode),
+                    Mode = ArrSettings.NormalizeMode(config.RadarrMode),
                     Url = config.RadarrUrl ?? string.Empty,
                     HasApiKey = SecretProtector.Unprotect(config.RadarrApiKey) != null,
                     ApiKeyUnreadable = SecretProtector.IsProtected(config.RadarrApiKey) && SecretProtector.Unprotect(config.RadarrApiKey) == null,
@@ -145,100 +123,9 @@ namespace GapFinder.Api
                     QualityProfileId = config.RadarrQualityProfileId,
                     QualityProfileName = config.RadarrQualityProfileName ?? string.Empty,
                     RootFolder = config.RadarrRootFolder ?? string.Empty,
-                    MinimumAvailability = NormalizeAvailability(config.RadarrMinimumAvailability)
+                    MinimumAvailability = ArrSettings.NormalizeAvailability(config.RadarrMinimumAvailability)
                 }
             };
-        }
-
-        private static string NormalizeMode(string mode) =>
-            string.Equals(mode, "Api", StringComparison.OrdinalIgnoreCase) ? "Api" : "Link";
-
-        private static string NormalizeAvailability(string value)
-        {
-            foreach (var v in new[] { "announced", "inCinemas", "released" })
-            {
-                if (string.Equals(value, v, StringComparison.OrdinalIgnoreCase))
-                {
-                    return v;
-                }
-            }
-            return "released";
-        }
-
-        /// <summary>
-        /// Validates the address: required when the service is enabled, http/https only, no trailing slash. No user
-        /// info, query or fragment: the plugin appends "/api/v3/...", so a "?" or "#" would move the API path into the
-        /// query/fragment, and credentials in the address would not be used but would show up in error messages.
-        /// </summary>
-        private static ArrServiceDto NormalizeService(ArrServiceDto service, string name)
-        {
-            var url = (service?.Url ?? string.Empty).Trim().TrimEnd('/');
-            var enabled = service != null && service.Enabled;
-            if (url.Length > 0)
-            {
-                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-                {
-                    throw new ArgumentException(name + ": please enter a full address starting with http:// or https://, e.g. http://nas:" + (name == "Sonarr" ? "8989" : "7878"));
-                }
-                if (uri.UserInfo.Length > 0 || url.IndexOf('?') >= 0 || url.IndexOf('#') >= 0)
-                {
-                    throw new ArgumentException(name + ": please enter only the address without user name, password, \"?\" or \"#\", e.g. http://nas:" + (name == "Sonarr" ? "8989" : "7878"));
-                }
-            }
-            else if (enabled)
-            {
-                throw new ArgumentException(name + ": an address is required when the link is enabled.");
-            }
-            return new ArrServiceDto
-            {
-                Enabled = enabled,
-                Mode = NormalizeMode(service?.Mode),
-                Url = url,
-                SearchNow = service != null && service.SearchNow,
-                QualityProfileId = service?.QualityProfileId ?? 0,
-                QualityProfileName = (service?.QualityProfileName ?? string.Empty).Trim(),
-                RootFolder = (service?.RootFolder ?? string.Empty).Trim(),
-                MinimumAvailability = NormalizeAvailability(service?.MinimumAvailability)
-            };
-        }
-
-        private static string NewProtectedKey(ArrServiceDto service, string current)
-        {
-            if (service != null && service.ClearApiKey)
-            {
-                return string.Empty;
-            }
-            var key = (service?.ApiKey ?? string.Empty).Trim();
-            return key.Length > 0 ? SecretProtector.Protect(key) : (current ?? string.Empty);
-        }
-
-        /// <summary>
-        /// Same rule as "Test connection": a saved key belongs to the saved address. Otherwise saving another address
-        /// would send the encrypted key there in plain text with the next request.
-        /// </summary>
-        private static void RequireKeyForNewAddress(string name, ArrServiceDto service, string newUrl, string savedUrl, string savedKey)
-        {
-            var keepsKey = SecretProtector.IsProtected(savedKey) && !(service != null && service.ClearApiKey) && string.IsNullOrWhiteSpace(service?.ApiKey);
-            if (keepsKey && newUrl.Length > 0 && !SameAddress(newUrl, savedUrl))
-            {
-                throw new ArgumentException(name + ": the address differs from the saved one. Select \"API\" and enter the API key again, or tick \"Remove saved key\".");
-            }
-        }
-
-        private static void ValidateApiMode(string name, ArrServiceDto service, string protectedKey)
-        {
-            if (!service.Enabled || service.Mode != "Api")
-            {
-                return;
-            }
-            if (SecretProtector.Unprotect(protectedKey) == null)
-            {
-                throw new ArgumentException(name + ": an API key is required for the API connection (" + name + " > Settings > General > API Key).");
-            }
-            if (name == "Radarr" && (service.QualityProfileId <= 0 || string.IsNullOrEmpty(service.RootFolder)))
-            {
-                throw new ArgumentException("Radarr: please click \"Test connection\" and choose a quality profile and a root folder.");
-            }
         }
 
         // =================================================================
@@ -250,34 +137,24 @@ namespace GapFinder.Api
             var name = string.Equals(request.Service, "Sonarr", StringComparison.OrdinalIgnoreCase) ? "Sonarr" : "Radarr";
             var config = Plugin.Instance.Configuration;
             var savedUrl = name == "Sonarr" ? config.SonarrUrl : config.RadarrUrl;
-            var url = NormalizeService(new ArrServiceDto { Url = request.Url }, name).Url;
+            var url = ArrSettings.NormalizeService(new ArrServiceDto { Url = request.Url }, name).Url;
             if (string.IsNullOrEmpty(url))
             {
                 url = savedUrl;
             }
-            var key = (request.ApiKey ?? string.Empty).Trim();
+            var savedKey = name == "Sonarr" ? config.SonarrApiKey : config.RadarrApiKey;
+            var key = ArrSettings.EnteredKey(name, request.ApiKey, savedKey);
             if (key.Length == 0)
             {
                 // The saved key is only sent to the saved address - otherwise a request with another address could
                 // obtain the encrypted key in plain text.
-                if (!SameAddress(url, savedUrl))
+                if (!ArrSettings.SameAddress(url, savedUrl))
                 {
                     return new ArrTestResult { Message = name + ": the address differs from the saved one - please enter the API key again to test the new address." };
                 }
-                key = SecretProtector.Unprotect(name == "Sonarr" ? config.SonarrApiKey : config.RadarrApiKey);
+                key = SecretProtector.Unprotect(savedKey);
             }
             return new ArrActions(_json, _logger).TestAsync(name, url, key, CancellationToken.None).GetAwaiter().GetResult();
-        }
-
-        /// <summary>Same address despite different spelling (case, default port, trailing slash).</summary>
-        private static bool SameAddress(string a, string b)
-        {
-            if (!Uri.TryCreate((a ?? string.Empty).TrimEnd('/') + "/", UriKind.Absolute, out var x) ||
-                !Uri.TryCreate((b ?? string.Empty).TrimEnd('/') + "/", UriKind.Absolute, out var y))
-            {
-                return false;
-            }
-            return Uri.Compare(x, y, UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0;
         }
 
         public object Post(AddToRadarr request)
@@ -298,7 +175,7 @@ namespace GapFinder.Api
 
         private static string RequireApi(string name, bool enabled, string mode, string protectedKey)
         {
-            if (!enabled || NormalizeMode(mode) != "Api")
+            if (!enabled || ArrSettings.NormalizeMode(mode) != "Api")
             {
                 throw new ArgumentException(name + " API connection is not enabled (Options tab).");
             }
@@ -321,12 +198,13 @@ namespace GapFinder.Api
             var maxParallel = ClampParallel(request.MaxParallelRequests ?? Plugin.Instance.Configuration.MaxParallelRequests);
 
             // Remember the choice so the page can preselect it next time.
-            var config = Plugin.Instance.Configuration;
-            config.ScanSeries = request.ScanSeries;
-            config.ScanMovies = request.ScanMovies;
-            config.LibraryIds = request.LibraryIds ?? new string[0];
-            config.MaxParallelRequests = maxParallel;
-            Plugin.Instance.SaveConfiguration();
+            Plugin.Instance.ChangeConfiguration((updated, saved) =>
+            {
+                updated.ScanSeries = request.ScanSeries;
+                updated.ScanMovies = request.ScanMovies;
+                updated.LibraryIds = request.LibraryIds ?? new string[0];
+                updated.MaxParallelRequests = maxParallel;
+            });
 
             var started = ScanManager.TryStart(new ScanManager.ScanRequest
             {
@@ -547,13 +425,7 @@ namespace GapFinder.Api
         /// Change nothing once an uninstall has started (the plugin stays loaded until Emby restarts); otherwise the
         /// data folder, configuration or NFO backups would be recreated.
         /// </summary>
-        private static void EnsureNotUninstalling()
-        {
-            if (Plugin.IsUninstalling)
-            {
-                throw new ArgumentException("Gap Finder is being uninstalled. Restart Emby Server to finish.");
-            }
-        }
+        private static void EnsureNotUninstalling() => Plugin.EnsureNotUninstalling();
 
         /// <summary>A running search would write the results with the old entries again when it ends.</summary>
         private static void EnsureNoSearchRunning()

@@ -218,9 +218,8 @@ namespace GapFinder.Tests
             var request = new SaveOptions { Sonarr = new ArrServiceDto { Mode = "Link", Url = url, ApiKey = key, ClearApiKey = clear }, Radarr = new ArrServiceDto() };
             if (accepted)
             {
-                // Only the check: Plugin.SaveConfiguration needs a real Emby server.
-                var check = typeof(GapFinderService).GetMethod("RequireKeyForNewAddress", BindingFlags.NonPublic | BindingFlags.Static);
-                check.Invoke(null, new object[] { "Sonarr", request.Sonarr, url.TrimEnd('/'), config.SonarrUrl, config.SonarrApiKey });
+                Service().Post(request);
+                Assert.Equal(url.TrimEnd('/'), _env.Plugin.Configuration.SonarrUrl);
             }
             else
             {

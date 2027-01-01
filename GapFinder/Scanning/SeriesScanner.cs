@@ -163,7 +163,7 @@ namespace GapFinder.Scanning
                     {
                         Interlocked.Increment(ref _cache.SeriesFetched);
                         // Only lists of ended series are reused; others would only fill the file.
-                        if (CachePolicy.IsEnded(result.Status) && remote.Count > 0 && !string.IsNullOrEmpty(providerSeriesId))
+                        if (CachePolicy.IsEnded(result.Status) && !CachePolicy.HasEpisodeAfter(remote, CalendarDate.Today) && remote.Count > 0 && !string.IsNullOrEmpty(providerSeriesId))
                         {
                             cacheEntry = new CachedEpisodeList
                             {
@@ -294,6 +294,7 @@ namespace GapFinder.Scanning
         /// Old series often lack air dates on the provider; Emby then never lists those episodes as missing. A missing
         /// episode without a date counts as aired if the series has ended or a later regular episode (by season and
         /// number) has already aired. Specials (season 0) only via "ended", since their order is not meaningful.
+        /// Emby's status can be outdated: a series with an episode dated in the future is not over, whatever it says.
         /// </summary>
         public static void MarkAssumedAired(IEnumerable<SeasonResult> seasons, bool ended,
             IEnumerable<(int Season, int Episode, DateTimeOffset? Date)> providerEpisodes, DateTime today)
@@ -301,6 +302,10 @@ namespace GapFinder.Scanning
             long? latestAired = null;
             foreach (var e in providerEpisodes)
             {
+                if (e.Date.HasValue && e.Date.Value.UtcDateTime.Date > today.Date)
+                {
+                    ended = false;
+                }
                 // Dates are normalized calendar days (UTC midnight, see CalendarDate); today is server-local.
                 if (e.Season > 0 && e.Date.HasValue && e.Date.Value.UtcDateTime.Date <= today.Date)
                 {

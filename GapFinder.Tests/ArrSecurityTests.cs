@@ -229,7 +229,7 @@ namespace GapFinder.Tests
 
         private static string Normalize(string url)
         {
-            var method = typeof(GapFinderService).GetMethod("NormalizeService", BindingFlags.NonPublic | BindingFlags.Static);
+            var method = typeof(Plugin).Assembly.GetType("GapFinder.Arr.ArrSettings").GetMethod("NormalizeService");
             try
             {
                 return ((ArrServiceDto)method.Invoke(null, new object[] { new ArrServiceDto { Url = url, Enabled = true }, "Sonarr" })).Url;

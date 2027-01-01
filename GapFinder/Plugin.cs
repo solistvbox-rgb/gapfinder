@@ -7,6 +7,7 @@ using MediaBrowser.Model.Drawing;
 using MediaBrowser.Model.Logging;
 using MediaBrowser.Model.Plugins;
 using MediaBrowser.Model.Serialization;
+using GapFinder.Arr;
 using GapFinder.Data;
 
 namespace GapFinder
@@ -20,11 +21,15 @@ namespace GapFinder
 
         private readonly GapFinderLogger _logger;
 
+        /// <summary>Held while the settings are replaced, saved or deleted.</summary>
+        private readonly object _settingsLock = new object();
+
         public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer, ILogManager logManager)
             : base(applicationPaths, xmlSerializer)
         {
             Instance = this;
             _logger = new GapFinderLogger(logManager);
+            SecretProtector.RestrictExistingKey();
         }
 
         public static Plugin Instance { get; private set; }
@@ -49,6 +54,82 @@ namespace GapFinder
         /// configuration or NFO backups), so no leftovers are created.
         /// </summary>
         public static bool IsUninstalling { get; private set; }
+
+        internal static void EnsureNotUninstalling()
+        {
+            if (IsUninstalling)
+            {
+                throw new ArgumentException("Gap Finder is being uninstalled. Restart Emby Server to finish.");
+            }
+        }
+
+        /// <summary>
+        /// Emby's own API for plugin settings (POST /Plugins/{Id}/Configuration) ends here. The rules for the
+        /// Sonarr/Radarr address and API key are the same as in the Options tab.
+        /// </summary>
+        public override void UpdateConfiguration(BasePluginConfiguration configuration)
+        {
+            var updated = configuration as PluginConfiguration ?? throw new ArgumentNullException(nameof(configuration));
+            lock (_settingsLock)
+            {
+                EnsureNotUninstalling();
+                ArrSettings.Apply(updated, Configuration);
+                ReplaceConfiguration(updated);
+            }
+        }
+
+        /// <summary>
+        /// Changes some settings and saves them. The change is made to a copy that replaces the current settings as a
+        /// whole, so a running request never sees e.g. the new address together with the old API key.
+        /// </summary>
+        /// <param name="change">Gets the copy to change and the current settings; an exception leaves everything as it was.</param>
+        /// <returns>The new settings.</returns>
+        internal PluginConfiguration ChangeConfiguration(Action<PluginConfiguration, PluginConfiguration> change)
+        {
+            lock (_settingsLock)
+            {
+                EnsureNotUninstalling();
+                var updated = Configuration.Copy();
+                change(updated, Configuration);
+                ReplaceConfiguration(updated);
+                return updated;
+            }
+        }
+
+        private void ReplaceConfiguration(PluginConfiguration updated)
+        {
+            var saved = Configuration;
+            Configuration = updated;
+            try
+            {
+                base.SaveConfiguration();
+            }
+            catch (Exception ex)
+            {
+                Configuration = saved;
+                try
+                {
+                    // Emby empties the file before writing; without this, a failed write would lose all settings.
+                    base.SaveConfiguration();
+                }
+                catch (Exception)
+                {
+                    // Same problem again (e.g. no write access, which leaves the file as it was).
+                }
+                throw new ArgumentException("The settings were not saved: " + ex.Message, ex);
+            }
+        }
+
+        public override void SaveConfiguration()
+        {
+            lock (_settingsLock)
+            {
+                if (!IsUninstalling)
+                {
+                    base.SaveConfiguration();
+                }
+            }
+        }
 
         public string SeriesResultsFilePath => Path.Combine(DataFolder, "series-results.json");
 
@@ -75,7 +156,11 @@ namespace GapFinder
         public override void OnUninstalling()
         {
             base.OnUninstalling();
-            IsUninstalling = true;
+            lock (_settingsLock)
+            {
+                // Settings being saved right now are finished first and deleted below.
+                IsUninstalling = true;
+            }
 
             // A running search would otherwise save its results after the deletion and recreate the folder.
             try

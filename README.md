@@ -49,7 +49,8 @@ The page appears in the dashboard under **Advanced → Gap Finder**.
 
 - Grouped by series → season → episode, with completeness in percent and completely missing seasons marked
 - Episodes without an air date (common for old series on TheTVDB) count as aired when the series has ended or a
-  later episode has already aired - Emby's own missing episodes list hides them
+  later episode has already aired - Emby's own missing episodes list hides them. A series with announced episodes is
+  not treated as ended, even if Emby still says so
 - A "+N upcoming" button per series shows its upcoming episodes and episodes without an air date on request
 - Filters for specials, upcoming episodes, continuing/ended series and completely missing seasons only;
   sorting by name, missing episodes, completeness or year

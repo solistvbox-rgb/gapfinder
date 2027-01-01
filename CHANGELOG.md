@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.0.6
+
+- Series that Emby still lists as "Ended" although new episodes are announced: when an episode has a future date,
+  episodes without a date no longer count as missing but as upcoming, and the episode list is fetched at every search.
+- Incomplete answers of TMDB are recognized: when a collection lacks a movie that TMDB itself assigns to it, the
+  collection is listed under "could not be loaded" instead of listing its movies as assigned to a wrong collection.
+  Such answers are not saved, and those saved by older versions are asked again.
+- Security: Emby's own API for plugin settings (`POST /Plugins/{Id}/Configuration`, administrators only) now follows
+  the same rules as the Options tab. Before, a new Sonarr/Radarr address could be saved there without entering the API
+  key again, and the saved key was then sent to the new address. A key in plain text is now encrypted there too.
+- Security: on Linux, `secret.key` is readable only by the account Emby runs as, if the drive supports permissions.
+  This also applies to an existing file after the update; saved API keys stay valid.
+- Settings are replaced as a whole when saved, so a running request never works with half-changed settings. If the file
+  cannot be written, the old settings stay in effect and the page shows the error.
+
 ## 1.0.0.5
 
 - The "Check your library settings" hint was hidden when nothing missing was found - exactly when it matters.
